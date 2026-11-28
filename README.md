@@ -182,17 +182,30 @@ Qubit AIを判断・計画・探索の中核として利用し、ツール実行
 
 | 項目 | 内容 |
 | :--- | :--- |
-| モデル名 | NeuroQuantum（`neuroq_checkpoint.pt`、Q-TPU と同じモデル） |
+| モデル名 | Qubit Fox 1（QTPU Fox で動かす） |
 | アーキテクチャ | NeuroQuantum Transformer |
-| 規模 | 約38.5Mパラメータ |
-| 語彙数 | 32,000 |
-| 埋め込み次元 | 512 |
-| 隠れ次元 | 1,024 |
-| 層数 | 6（各ブロックに QBNN 層が 2 つ、計 12 層） |
-| ヘッド数 | 8 |
+| 規模 | 119.3Mパラメータ（埋め込みを除く 100.8M、QBNN 部 50.4M） |
+| 語彙数 | 8,000（SentencePiece） |
+| 埋め込み次元 | 1,024 |
+| QBNN 層の中間次元 | 2,048 |
+| 層数 | 6 ブロック（QBNN 層は各ブロック 2 つ、計 12 層） |
+| ヘッド数 | 16 |
+| 最大系列長 | 2,048 |
 | 主な学習対象 | 日本語、一般知識、指示、会話、数学、コード |
 
-※ Q-TPU（FPGA 回路）が実際に動かしているモデルの構成に合わせています。3B 規模の構成は `neuroquantum_layered.py` のティア設定にある将来の目標で、現行のチェックポイントではありません。
+Fox 1 は、現行の NeuroQuantum（Fox 0、約 21M、埋め込み 512 / 中間 1024 / 8 ヘッド）の幅を 2 倍にしたモデルです。仕様は Q-TPU の `docs/fox1_spec.md` にあります。
+
+### Qubit のモデル名と大きさ（Q-TPU のグレードと対応）
+
+| モデル | Q-TPU | 級 | embed / hidden | ヘッド / 層 | 設定の元 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Qubit Fox | QTPU Fox | 100M | 544 / 1280 | 8 / 7 | `pretrain_fresh_100m.py` の `ARCH` |
+| Qubit Wolf | QTPU Wolf | 1B | 1792 / 4864 | 16 / 24 | `billion_1b` |
+| Qubit Cheetah | QTPU Cheetah | 3B | 2560 / 6912 | 20 / 26 | `billion_3b` |
+| Qubit Tiger | QTPU Tiger | 13B | 5120 / 13824 | 40 / 40 | `billion_13b` |
+| Qubit Lion | QTPU Lion | 70B | 8192 / 28672 | 64 / 80 | `billion_70b` |
+
+「級」は呼び名で、実際のパラメータ数は `billion_*` の名前とは一致しません（詳細は Q-TPU の `docs/grades.md`）。Wolf 以上は乱数重みで Q-TPU の回路を確認した段階で、学習済みではありません。
 
 ---
 
