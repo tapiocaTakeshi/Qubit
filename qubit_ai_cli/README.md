@@ -12,7 +12,7 @@ pip install textual          # もしくは pip install -r ../requirements.txt
 ```
 
 NeuroQuantum / Quantum / Echo バックエンドは pure Python なので追加依存はありません。
-学習済みモデル（torch）を使う場合のみ `torch` とチェックポイントが必要です。
+学習済みモデルを使う場合は `torch`、`numpy`、`sentencepiece` と、学習時のチェックポイントおよび対応するトークナイザーが必要です。
 
 ## 起動
 
@@ -31,6 +31,18 @@ python -m qubit_ai_cli.app --backend echo                 # 動作確認用
 
 引数を省略すると、利用可能な最良のバックエンドを自動選択します
 （`neuroquantum` → `quantum` → `echo`）。
+
+### 学習済みモデルを指定する
+
+`train_hf_dataset.py` で保存したファイルを使う例です。語彙数が同じでもトークン ID の割り当てが異なることがあるため、必ず学習時のペアを指定してください。
+
+```bash
+export QUBIT_CHECKPOINT=./neuroq_small_checkpoint.pt
+export QUBIT_TOKENIZER=./neuroq_small_tokenizer.model
+python -m qubit_ai_cli.app --backend neuroquantum-model
+```
+
+指定を省略すると、重みは `./checkpoints/` の候補、次に `./neuroq_checkpoint.pt` の順で探し、トークナイザーは `./neuroq_tokenizer.model` を使います。このバックエンドは直近の質問を「質問」「回答」の形式に整えて推論します。前のターンの履歴は入力に含めません。
 
 ## 使い方
 

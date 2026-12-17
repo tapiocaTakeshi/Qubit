@@ -7,7 +7,10 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from neuroquantum_layered import LocalAttention, NeuroQuantum, NeuroQuantumConfig, QBNNLayer
+from neuroquantum_layered import (
+    LocalAttention, NeuroQuantum, NeuroQuantumAI, NeuroQuantumConfig, NeuroQuantumDecoder,
+    NeuroQuantumTokenizer, QBNNLayer, next_token_probabilities,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -174,3 +177,180 @@ def test_cuda_mixed_precision_forward_and_backward(dtype):
     for p in model.parameters():
         if p.grad is not None:
             assert torch.isfinite(p.grad).all()
+
+
+@pytest.mark.parametrize("window,prompt_length", [(1, 2), (4, 2), (4, 8), (16, 3), (4, 11), (4, 14)])
+@pytest.mark.parametrize("mode", ["standard", "complete"])
+def test_incremental_logits_match_full_window_at_every_position(window, prompt_length, mode):
+    config = NeuroQuantumConfig(vocab_size=32, embed_dim=16, hidden_dim=24, num_heads=2,
+                                num_layers=2, max_seq_len=11, attention_window=window,
+                                qbnn_bloch_mode=mode)
+    model = NeuroQuantum(config).eval()
+    keys = set(model.state_dict())
+    tokens = torch.randint(0, 32, (2, 17))
+    decoder = NeuroQuantumDecoder(model)
+    with torch.no_grad():
+        for end in range(prompt_length, tokens.size(1) + 1):
+            start = 0 if end == prompt_length else end - 1
+            expected = model(tokens[:, max(0, end - config.max_seq_len):end])[:, -1]
+            actual = decoder.step(tokens[:, start:end])
+            torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+            for k, v in (decoder._kv_cache or {}).values():
+                assert k.size(-2) == v.size(-2) <= window - 1
+                assert k.untyped_storage().nbytes() <= 2 * window * 16 * k.element_size()
+    assert decoder._kv_cache is None
+    assert set(model.state_dict()) == keys
+
+
+def test_decoders_are_request_local_and_only_project_new_positions():
+    model = tiny_model().eval()
+    a, b = torch.randint(0, 32, (2, 10)).split(1)
+    first, second = NeuroQuantumDecoder(model), NeuroQuantumDecoder(model)
+    with patch.object(model.token_embedding, "forward", wraps=model.token_embedding.forward) as embed, \
+         patch.object(model.output_head, "forward", wraps=model.output_head.forward) as head:
+        first.step(a[:, :8])
+        second.step(b[:, :9])
+        actual_a = first.step(a[:, 8:9])
+        actual_b = second.step(b[:, 9:])
+        assert [c.args[0].size(1) for c in embed.call_args_list] == [8, 9, 1, 1]
+        assert [c.args[0].size(1) for c in head.call_args_list] == [1] * 4
+    torch.testing.assert_close(actual_a, model(a[:, :9])[:, -1], atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(actual_b, model(b)[:, -1], atol=1e-6, rtol=1e-5)
+    with pytest.raises(ValueError, match="one new token"):
+        first.step(b)
+    with pytest.raises(ValueError, match="eval"):
+        NeuroQuantumDecoder(model.train()).step(a)
+
+
+def test_decoder_recomputes_prefix_for_measurements_or_explicit_opt_out():
+    model = tiny_model().eval()
+    tokens = torch.randint(0, 32, (1, 7))
+    for rate, enabled in [(0.6, True), (0.0, False)]:
+        with model.measurement(rate):
+            decoder = NeuroQuantumDecoder(model, use_cache=enabled)
+            decoder.step(tokens[:, :-1])
+            torch.manual_seed(27)
+            actual = decoder.step(tokens[:, -1:])
+            torch.manual_seed(27)
+            expected = model(tokens)[:, -1]
+            torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+            assert model.apqb_coherence().shape == (1, 7)
+
+
+def test_sampling_penalizes_either_sign_and_preserves_hard_constraints():
+    tokenizer = NeuroQuantumTokenizer(vocab_size=12)
+
+    def probs(logits, generated, n=0, **kwargs):
+        return next_token_probabilities(
+            logits, generated, tokenizer, temperature=1, top_k=0, top_p=1,
+            repetition_penalty=1.3, no_repeat_ngram_size=n, block_eos=True, **kwargs,
+        )
+
+    for sign in (-1, 1):
+        logits = torch.full((12,), float(sign))
+        for weighted in (True, False):
+            p = probs(logits, [6], recency_weighted=weighted)
+            assert 0 < p[6] < p[7]
+            assert p[:6].sum() == 0
+    assert probs(logits, [6, 7, 6], n=2)[7] == 0
+    assert probs(logits, [6, 7], n=1)[6:8].sum() == 0
+    assert probs(logits, [6, 7, 6], repeat_span_blocking=True)[7] == 0
+    logits[7:] = torch.nan
+    logits[8] = torch.inf
+    assert probs(logits, [6], n=1)[6] == 1  # relax only repetition
+    logits[6] = -torch.inf
+    assert probs(logits, []) is None
+
+
+def test_top_p_includes_crossing_token_after_top_k():
+    logits = torch.full((12,), -torch.inf)
+    logits[6:10] = torch.tensor([0.48, 0.27, 0.20, 0.05]).log()
+    p = next_token_probabilities(
+        logits, [], NeuroQuantumTokenizer(12), temperature=1, top_k=3, top_p=0.7,
+        repetition_penalty=1, no_repeat_ngram_size=0,
+    )
+    torch.testing.assert_close(p[6:10], torch.tensor([0.64, 0.36, 0., 0.]))
+
+
+def scripted_ai():
+    ai = NeuroQuantumAI.__new__(NeuroQuantumAI)
+    ai.model = tiny_model().eval()
+    ai.tokenizer = NeuroQuantumTokenizer(32)
+    ai.tokenizer._build_vocab_fallback(["量子です。質問: 回答\n"], min_freq=1)
+    ai.max_seq_len, ai.device = 32, "cpu"
+    ai.use_quantum_simulation = False
+    ai._search_index = None
+    return ai
+
+
+def output_script(ai, text):
+    ids = iter(ai.tokenizer.encode(text, add_special=False) + [ai.tokenizer.eof_id])
+
+    def project(x):
+        row = x.new_full((*x.shape[:-1], ai.model.config.vocab_size), -100.)
+        row[..., next(ids)] = 100.
+        return row
+
+    return patch.object(ai.model.output_head, "forward", side_effect=project)
+
+
+def test_long_rag_prompt_does_not_consume_or_leak_into_answer():
+    ai = scripted_ai()
+    ai.add_documents(["量子です。" * 20])
+    with output_script(ai, "量子です。"):
+        assert ai.generate_with_search("量子", max_length=4, top_k=1, mode="bm25") == "量子です"
+    with output_script(ai, "量子です。"):
+        assert ai.generate("量子", max_length=10, top_k=1) == "量子量子です。"
+    with output_script(ai, "量子です。"):
+        assert ai.generate("量子", max_length=10, top_k=1, return_full_text=False,
+                           no_repeat_ngram_size=1) == "量子です。"
+
+
+def test_handler_decodes_only_answer_and_honors_minimum_length():
+    from handler import EndpointHandler
+    ai = scripted_ai()
+    handler = EndpointHandler.__new__(EndpointHandler)
+    handler.model, handler.tokenizer, handler.device = ai.model, ai.tokenizer, ai.device
+    handler.config = vars(ai.model.config)
+    params = {"min_new_tokens": 1, "top_k": 1, "max_new_tokens": 10, "no_repeat_ngram_size": 1}
+    with output_script(ai, "量子です。"), patch.object(
+        ai.model.token_embedding, "forward", wraps=ai.model.token_embedding.forward
+    ) as embed:
+        result = handler._handle_inference({"prompt": "量子", "parameters": params})[0]
+    assert result["generated_text"] == "量子です。"
+    assert result["debug"]["generated_token_count"] == 5
+    assert result["debug"]["debug_tokens"][-1]["is_eof"]
+    assert [c.args[0].size(1) for c in embed.call_args_list[1:]] == [1] * 5
+
+
+def test_greedy_inference_uses_latest_context_instead_of_fixed_512_padding():
+    from inference import generate_text
+    ai = scripted_ai()
+    prompt = "量" * 520 + "子"
+    with output_script(ai, "です。"), patch.object(
+        ai.model.token_embedding, "forward", wraps=ai.model.token_embedding.forward
+    ) as embed:
+        assert generate_text(ai.model, ai.tokenizer, prompt, return_full_text=False) == "です。"
+    assert embed.call_args_list[0].args[0].tolist() == [ai.tokenizer.encode(prompt, False)[-32:]]
+
+
+def test_cli_loads_training_config_and_returns_only_completion(tmp_path, monkeypatch):
+    from qubit_ai_cli.backend import load_backend
+    config = NeuroQuantumConfig(vocab_size=32, embed_dim=16, hidden_dim=24, num_heads=2,
+                                num_layers=2, max_seq_len=32, attention_window=3,
+                                lambda_entangle=0.37, qbnn_bloch_mode="complete", qbnn_bloch_rank=4)
+    model = NeuroQuantum(config).eval()
+    ckpt, tok = tmp_path / "weight.pt", tmp_path / "tokenizer.model"
+    torch.save({"model_state": model.state_dict(), "config": vars(config)}, ckpt)
+    tok.touch()
+    monkeypatch.setenv("QUBIT_CHECKPOINT", str(ckpt))
+    monkeypatch.setenv("QUBIT_TOKENIZER", str(tok))
+    with patch("inference.NeuroQuantumTokenizer") as tokenizer, patch("torch.cuda.is_available", return_value=False):
+        tokenizer.return_value.__len__.return_value = 32
+        backend = load_backend("neuroquantum-model")
+    tokens = torch.randint(0, 32, (1, 9))
+    torch.testing.assert_close(backend._model(tokens), model(tokens))
+    with patch("inference.generate_text", return_value="回答です") as generate:
+        assert backend.reply("質問です", []) == "回答です"
+        assert generate.call_args.args[2] == "質問: 質問です\n回答:"
+        assert generate.call_args.kwargs["return_full_text"] is False

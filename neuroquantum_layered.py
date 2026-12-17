@@ -200,6 +200,24 @@ class NeuroQuantumConfig:
         self.qbnn_bloch_rank = qbnn_bloch_rank
         self.qbnn_bloch_mode = qbnn_bloch_mode
 
+    @classmethod
+    def from_checkpoint(cls, config: dict) -> "NeuroQuantumConfig":
+        """Restore the training architecture, including older RunPod key names."""
+        return cls(
+            vocab_size=config["vocab_size"],
+            embed_dim=config["embed_dim"],
+            hidden_dim=config.get("hidden_dim", config["embed_dim"] * 2),
+            num_heads=config["num_heads"],
+            num_layers=config["num_layers"],
+            max_seq_len=config["max_seq_len"],
+            attention_window=config.get("attention_window", 512),
+            dropout=config.get("dropout", 0.1),
+            lambda_entangle=config.get("lambda_entangle", config.get("entangle_strength", 0.5)),
+            qbnn_bloch=config.get("qbnn_bloch", True),
+            qbnn_bloch_rank=config.get("qbnn_bloch_rank", 16),
+            qbnn_bloch_mode=config.get("qbnn_bloch_mode", "standard"),
+        )
+
 
 def detect_gpu_tier() -> Tuple[str, str, dict]:
     """
@@ -1196,7 +1214,8 @@ class LocalAttention(nn.Module):
         self.out_proj = nn.Linear(embed_dim, embed_dim)
         self.dropout = nn.Dropout(dropout)
 
-    def forward(self, x: torch.Tensor, mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, mask: Optional[torch.Tensor] = None,
+                *, kv_cache=None) -> torch.Tensor:
         """
         Local Self-Attention with limited window
 
@@ -1219,8 +1238,24 @@ class LocalAttention(nn.Module):
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
 
-        # Compute exact sliding-window attention in bounded query blocks.
-        output = self._local_attention(q, k, v, mask)
+        if kv_cache is not None and self in kv_cache:
+            # The single query is at the *end* of the window. A rectangular
+            # is_causal=True mask would align it with the first key instead.
+            past_k, past_v = kv_cache[self]
+            k = torch.cat((past_k, k), dim=-2)
+            v = torch.cat((past_v, v), dim=-2)
+            output = F.scaled_dot_product_attention(q, k, v, scale=self.scale)
+        else:
+            output = self._local_attention(q, k, v, mask)
+
+        if kv_cache is not None and self.attention_window > 1:
+            # Reserve one slot for the next token. Copy long prompt slices
+            # so that their views don't keep the full projection alive.
+            keep = self.attention_window - 1
+            tail_k, tail_v = k[..., -keep:, :], v[..., -keep:, :]
+            if seq_len > keep:
+                tail_k, tail_v = tail_k.clone(), tail_v.clone()
+            kv_cache[self] = tail_k, tail_v
 
         # Reshape back to (batch, seq_len, embed_dim)
         output = output.transpose(1, 2).contiguous()
@@ -1376,7 +1411,8 @@ class QBNNTransformerBlock(nn.Module):
 
         self.dropout = nn.Dropout(config.dropout)
 
-    def forward(self, x: torch.Tensor, mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, mask: Optional[torch.Tensor] = None,
+                *, kv_cache=None) -> torch.Tensor:
         """
         ハイブリッドデコーダーフォワード (Local Attention + QBNN)
 
@@ -1390,7 +1426,7 @@ class QBNNTransformerBlock(nn.Module):
         # === Attention SubLayer ===
         residual = x
         x = self.norm1(x)
-        attn_out = self.local_attention(x, mask)
+        attn_out = self.local_attention(x, mask, kv_cache=kv_cache)
         x = residual + self.dropout(attn_out)
 
         # === Feed-Forward SubLayer ===
@@ -2171,7 +2207,8 @@ class NeuroQuantum(nn.Module):
             torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
     
     def forward(self, token_ids: torch.Tensor, mask: Optional[torch.Tensor] = None,
-                verbose: bool = False) -> torch.Tensor:
+                verbose: bool = False, *, last_token_only: bool = False,
+                _kv_cache=None, _position_offset: int = 0) -> torch.Tensor:
         """
         GPT型デコーダーのみのTransformer フォワード（図4-15のフローに準拠）
         
@@ -2179,14 +2216,21 @@ class NeuroQuantum(nn.Module):
             token_ids: (batch, seq) トークンID（トークン化済みのテキスト）
             mask: Optional attention mask (NoneでもLocalAttentionが因果制約を適用)
             verbose: 各層の入出力を詳細にログ出力するか
+            last_token_only: 最後の位置だけを語彙に射影する（生成用）
+            _kv_cache, _position_offset: NeuroQuantumDecoder 用のリクエスト内状態
         
         Returns:
-            (batch, seq, vocab_size) ロジット
+            (batch, seq, vocab_size) ロジット。last_token_only のときは seq=1
         """
         import logging
         logger = logging.getLogger(__name__)
         
         batch, seq = token_ids.shape
+        if _kv_cache is not None:
+            if self.training or torch.is_grad_enabled() or mask is not None:
+                raise ValueError("KV cache requires unmasked inference in eval mode")
+            if _position_offset and seq != 1:
+                raise ValueError("Expected a single token after the prompt")
 
         # Bounds checking to prevent CUDA gather index out of bounds error
         # Clamp token_ids to valid range [0, vocab_size-1]
@@ -2226,7 +2270,8 @@ class NeuroQuantum(nn.Module):
                 logger.info(f"  - 統計: mean={token_embeds.mean().item():.4f}, std={token_embeds.std().item():.4f}")
             
             # [2] 位置埋め込み層
-            positions = torch.arange(seq, device=token_ids.device).unsqueeze(0).expand(batch, -1)
+            positions = torch.arange(_position_offset, _position_offset + seq,
+                                     device=token_ids.device).unsqueeze(0).expand(batch, -1)
             # Clamp positions to valid range [0, max_seq_len-1]
             positions = positions.clamp(0, self.config.max_seq_len - 1)
             pos_embeds = self.position_embedding(positions)
@@ -2276,7 +2321,7 @@ class NeuroQuantum(nn.Module):
             if self.config.gradient_checkpointing and self.training and torch.is_grad_enabled():
                 hidden_states = checkpoint(block, hidden_states, mask, use_reentrant=False)
             else:
-                hidden_states = block(hidden_states, mask)
+                hidden_states = block(hidden_states, mask, kv_cache=_kv_cache)
 
             if verbose:
                 logger.info(f"[Block {block_idx + 1}/{self.config.num_layers}]")
@@ -2299,6 +2344,8 @@ class NeuroQuantum(nn.Module):
         # ========================================
         # [11] 線形出力層 (Output Head)
         # ========================================
+        if last_token_only:
+            hidden_states = hidden_states[:, -1:, :]
         logits = self.output_head(hidden_states)
         
         if verbose:
@@ -2546,6 +2593,123 @@ class NeuroQuantum(nn.Module):
         if len(self.transformer_blocks) == 0:
             return None
         return self.transformer_blocks[-1].ffn_qbnn_layer2.last_eta_token
+
+
+def next_token_probabilities(
+    logits: torch.Tensor, generated: List[int], tokenizer, *,
+    temperature: float, top_k: int, top_p: float, repetition_penalty: float,
+    no_repeat_ngram_size: int, presence_penalty: float = 0.0,
+    frequency_penalty: float = 0.0, repeat_span_blocking: bool = False,
+    block_eos: bool = False, recency_weighted: bool = False, avoid=(),
+) -> Optional[torch.Tensor]:
+    """Filter one logit row. Only the continuation counts as repetition."""
+    scores = logits.float() / max(temperature, 1e-5)
+    vocab = scores.size(0)
+    scores.masked_fill_(~torch.isfinite(scores), -torch.inf)
+    special = {tokenizer.pad_id, tokenizer.unk_id, tokenizer.bof_id, tokenizer.bos_id}
+    if block_eos:
+        special.update((tokenizer.eos_id, tokenizer.eof_id))
+    scores[[i for i in special if 0 <= i < vocab]] = -torch.inf
+
+    if generated and (repetition_penalty != 1 or presence_penalty or frequency_penalty):
+        # Apply every update together, avoiding a CPU/GPU synchronization per ID.
+        recent = generated[-100:]
+        counts = Counter(recent)
+        last = {token: pos for pos, token in enumerate(recent)}
+        ids = [i for i in counts if 0 <= i < vocab]
+        if ids:
+            factors = []
+            for i in ids:
+                weight = 0.15
+                if recency_weighted:
+                    weight *= 1 + last[i] / max(len(recent) - 1, 1)
+                factors.append(max(1.0, repetition_penalty) ** (1 + weight * counts[i]))
+            scale = scores.new_tensor(factors)
+            shifts = scores.new_tensor([presence_penalty + frequency_penalty * counts[i] for i in ids])
+            values = scores[ids]
+            scores[ids] = torch.where(values > 0, values / scale, values * scale) - shifts
+
+    banned = set(avoid)
+    n = no_repeat_ngram_size
+    if n == 1:
+        banned.update(generated)
+    elif 1 < n <= len(generated):
+        prefix = generated[1 - n:]
+        banned.update(generated[i + n - 1] for i in range(len(generated) - n + 1)
+                      if generated[i:i + n - 1] == prefix)
+    if repeat_span_blocking:
+        for span in range(1, min(8, len(generated) // 2) + 1):
+            suffix = generated[-span:]
+            banned.update(generated[i + span] for i in range(len(generated) - 2 * span)
+                          if generated[i:i + span] == suffix)
+
+    if banned:
+        # Relax only the soft constraints on exhaustion. Never re-run the
+        # model, unmask special IDs, or turn invalid logits into random text.
+        filtered = scores.clone()
+        filtered[[i for i in banned if 0 <= i < vocab]] = -torch.inf
+        scores = torch.where(torch.isfinite(filtered).any(), filtered, scores)
+
+    if 0 < top_k < vocab:
+        ranked, indices = scores.topk(top_k)
+    elif top_p < 1:
+        ranked, indices = scores.sort(descending=True)
+    else:
+        ranked, indices = scores, None
+    if top_p < 1:
+        cumulative = ranked.softmax(dim=-1).cumsum(dim=-1)
+        ranked[1:].masked_fill_(cumulative[:-1] > top_p, -torch.inf)
+    probs = ranked.softmax(dim=-1)
+    if not torch.isfinite(probs).all():
+        return None
+    if indices is not None:
+        probs = torch.zeros_like(scores).scatter_(0, indices, probs)
+    return probs
+
+
+class NeuroQuantumDecoder:
+    """One generation request. Feed the prompt once, then one new token per step."""
+
+    def __init__(self, model: NeuroQuantum, *, use_cache: bool = True,
+                 max_seq_len: Optional[int] = None):
+        self.model = model
+        self.limit = model.config.max_seq_len
+        if max_seq_len is not None:
+            self.limit = min(self.limit, max_seq_len)
+        if self.limit < 1:
+            raise ValueError("max_seq_len must be positive")
+        self._tokens = None
+        # Sentence embeddings and stochastic measurements can change earlier
+        # positions when the prefix grows. Recompute those prefixes.
+        cacheable = use_cache and model.embedding is None and not any(
+            isinstance(m, QBNNLayer) and m.measurement_rate for m in model.modules()
+        )
+        self._kv_cache = {} if cacheable else None
+
+    @torch.no_grad()
+    def step(self, token_ids: torch.Tensor) -> torch.Tensor:
+        """Return next-token logits of shape (batch, vocab) without sampling."""
+        if self.model.training:
+            raise ValueError("Call model.eval() before decoding")
+        if token_ids.ndim != 2 or token_ids.size(1) == 0:
+            raise ValueError("Expected nonempty (batch, seq) token IDs")
+        if self._tokens is None:
+            offset = 0
+            self._tokens = token_ids[:, -self.limit:]
+            if token_ids.size(1) >= self.limit:
+                self._kv_cache = None
+        else:
+            if token_ids.shape != (self._tokens.size(0), 1):
+                raise ValueError("Pass one new token per batch row after the prompt")
+            offset = self._tokens.size(1)
+            self._tokens = torch.cat((self._tokens, token_ids), dim=1)[:, -self.limit:]
+            # Learned absolute positions restart at zero on every window shift.
+            if offset == self.limit:
+                self._kv_cache = None
+        if self._kv_cache is None:
+            return self.model(self._tokens, last_token_only=True)[:, -1, :]
+        return self.model(token_ids, last_token_only=True, _kv_cache=self._kv_cache,
+                          _position_offset=offset)[:, -1, :]
 
 
 # ========================================
@@ -3074,12 +3238,13 @@ class NeuroQuantumAI:
             mode: 検索モード (hybrid / bm25 / dense)
             template: ``{context}`` と ``{query}`` を含むプロンプトテンプレート
             return_results: True なら ``(生成テキスト, 検索結果)`` を返す
-            **generate_kwargs: ``generate()`` にそのまま渡す
+            **generate_kwargs: ``generate()`` に渡す。既定では参考文と質問を除いた回答のみを返す
         """
         from neuroquantum_search import DEFAULT_RAG_TEMPLATE, build_rag_prompt
 
         results = self.search(query, top_k=top_k, mode=mode) if len(self.search_index) else []
         prompt = build_rag_prompt(query, results, template=template or DEFAULT_RAG_TEMPLATE)
+        generate_kwargs.setdefault("return_full_text", False)
         text = self.generate(prompt=prompt, **generate_kwargs)
         if return_results:
             return text, results
@@ -3426,15 +3591,14 @@ class NeuroQuantumAI:
         # 量子測定結果をlogitsの調整に使用
         # ビット列を数値に変換し、logitsに量子的な影響を与える
         quantum_influence = torch.zeros_like(logits)
+        vocab_size = logits.size(0)
         for state, prob in probs.items():
-            # ビット列を整数に変換（例: "101" -> 5）
-            state_value = int(state, 2)
-            # 状態値を使ってlogitsの一部を調整
-            # vocab_sizeに対してモジュロを取り、循環的に影響を与える
-            vocab_size = logits.size(0)
-            for i in range(0, vocab_size, 8):  # 8トークンごとに影響
-                idx = (i + state_value) % vocab_size
-                quantum_influence[idx] += prob * 0.3  # 量子的な影響の強度
+            offset = int(state, 2)
+            quantum_influence[offset::8] += prob * 0.3
+            # Preserve the original modulo wrap on the last partial block.
+            last = (vocab_size - 1) // 8 * 8 + offset
+            if last >= vocab_size:
+                quantum_influence[last % vocab_size] += prob * 0.3
 
         # 元のlogitsに量子的な影響を加算
         adjusted_logits = logits + quantum_influence
@@ -3456,6 +3620,8 @@ class NeuroQuantumAI:
         temp_gamma: float = 1.0,      # temperature_mode="apqb" の式(18)の指数 γ
         measurement_rate: float = 0.0,  # 測定サンプリングの割合（0 で無効）
         n_floor: bool = False,        # n にガウス記号を付けて ⌊n⌋ にする
+        return_full_text: bool = True,
+        use_cache: bool = True,
     ) -> str:
         """
         テキスト生成（改善版）
@@ -3466,6 +3632,9 @@ class NeuroQuantumAI:
         - より安定したサンプリング
         
         Args:
+            max_length: プロンプトを除いた新規トークン数の上限。
+            return_full_text: 既定は従来どおり入力を含めて返す。False なら生成部分のみ。
+            use_cache: 通常の生成でリクエスト内の KV キャッシュを利用する。
             temperature: 後方互換性のための単一温度パラメータ。
                         指定された場合、temp_min = temperature * 0.8, 
                         temp_max = temperature * 1.2 に自動変換されます。
@@ -3518,59 +3687,16 @@ class NeuroQuantumAI:
         content_ids = self.tokenizer.encode(prompt, add_special=False)
         tokens = [self.tokenizer.bof_id, self.tokenizer.bos_id] + content_ids
 
-        tokens = torch.tensor(tokens, dtype=torch.long).unsqueeze(0).to(self.device)
-        generated = list(content_ids)
-        
-        # 重複防止用のN-gram履歴
-        ngram_history = []
-        
+        input_ids = torch.tensor([tokens], dtype=torch.long, device=self.device)
+        generated = []
+
         with torch.no_grad(), self.model.measurement(measurement_rate), self.model.n_floor(n_floor):
+            # APQB temperature uses the distribution across the entire context.
+            decoder = NeuroQuantumDecoder(self.model, max_seq_len=self.max_seq_len,
+                                          use_cache=use_cache and temperature_mode != "apqb")
             for step in range(max_length):
-                # 最新のmax_seq_lenトークンを使用
-                input_tokens = tokens[:, -self.max_seq_len:] if tokens.size(1) > self.max_seq_len else tokens
-                
-                logits = self.model(input_tokens)
-                next_logits = logits[0, -1, :].clone()
-
-                # ⚛️ 量子回路シミュレーションの影響を適用
+                next_logits = decoder.step(input_ids)[0]
                 next_logits = self._quantum_circuit_influence(next_logits, step)
-
-                # 🚫 生成開始時の接続詞抑制
-                if step == 0:
-                    conjunction_ids = self._get_conjunction_token_ids()
-                    for token_id in conjunction_ids:
-                        if token_id < next_logits.size(0):
-                            next_logits[token_id] = float('-inf')
-
-                # 強化された繰り返しペナルティ（温度調整の前に適用）
-                # 最近のトークンに対する強力なペナルティ（recency-weighted）
-                vocab_size = next_logits.size(-1)
-                if len(generated) > 0:
-                    # 最近100トークンに重複ペナルティ（50 → 100に拡大）
-                    window_size = min(100, len(generated))
-                    recent_tokens = generated[-window_size:]
-
-                    # トークンごとの出現位置を記録（recency tracking）
-                    token_positions = {}
-                    for pos, token_id in enumerate(recent_tokens):
-                        if token_id not in token_positions:
-                            token_positions[token_id] = []
-                        token_positions[token_id].append(pos)
-
-                    for token_id, positions in token_positions.items():
-                        if token_id >= vocab_size:  # bounds check to prevent CUDA gather error
-                            continue
-                        count = len(positions)
-                        # 最も新しい出現位置（0が最古、window_size-1が最新）
-                        most_recent_pos = max(positions)
-
-                        # Recency weight: 最近のトークンほど強くペナルティ
-                        # 0.5（最古） 〜 1.0（最新）
-                        recency_weight = 0.5 + 0.5 * (most_recent_pos / max(window_size - 1, 1))
-
-                        # 頻出度とrecencyを組み合わせたペナルティ
-                        penalty = repetition_penalty ** (1 + count * 0.3 * recency_weight)
-                        next_logits[token_id] /= penalty
 
                 coherence = self.model.apqb_coherence() if temperature_mode == "apqb" else None
                 if coherence is not None:
@@ -3584,86 +3710,24 @@ class NeuroQuantumAI:
                     temperature = temp_min + (temp_max - temp_min) * (0.5 + 0.5 * math.sin(theta_phase))
                 temperature = max(temp_min, min(temp_max, temperature))  # 範囲内に制限
 
-                # 温度調整
-                next_logits = next_logits / max(temperature, 0.1)  # ゼロ除算防止
-                
-                # N-gram重複防止
-                if no_repeat_ngram_size > 0 and len(generated) >= no_repeat_ngram_size - 1:
-                    # 現在のN-gram prefix（次のトークンを除く）
-                    current_ngram_prefix = tuple(generated[-(no_repeat_ngram_size-1):])
-
-                    # 過去に同じN-gram prefixが出現した位置を探す
-                    banned_tokens = set()
-                    for i in range(len(generated) - no_repeat_ngram_size + 1):
-                        # i番目から始まるN-gram prefix
-                        prev_ngram_prefix = tuple(generated[i:i + no_repeat_ngram_size - 1])
-
-                        # 現在のprefixと一致する場合、次のトークンをbanリストに追加
-                        if prev_ngram_prefix == current_ngram_prefix:
-                            next_token_id = generated[i + no_repeat_ngram_size - 1]
-                            banned_tokens.add(next_token_id)
-
-                    # banされたトークンに強力なペナルティを適用
-                    if banned_tokens:
-                        for token_id in banned_tokens:
-                            if token_id < vocab_size:  # bounds check to prevent CUDA gather error
-                                next_logits[token_id] = float('-inf')
-                
-                # Top-K（より厳格に）
-                if top_k > 0:
-                    top_k_actual = min(top_k, (next_logits != float('-inf')).sum().item())
-                    if top_k_actual > 0:
-                        top_k_vals, _ = torch.topk(next_logits, top_k_actual)
-                        threshold = top_k_vals[-1]
-                        indices_to_remove = next_logits < threshold
-                        next_logits[indices_to_remove] = float('-inf')
-                
-                # Top-P（より厳格に）
-                if top_p < 1.0:
-                    sorted_logits, sorted_indices = torch.sort(next_logits, descending=True)
-                    sorted_probs = F.softmax(sorted_logits, dim=-1)
-                    cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
-                    
-                    sorted_indices_to_remove = cumulative_probs > top_p
-                    sorted_indices_to_remove[1:] = sorted_indices_to_remove[:-1].clone()
-                    sorted_indices_to_remove[0] = False
-                    
-                    indices_to_remove = sorted_indices[sorted_indices_to_remove]
-                    next_logits[indices_to_remove] = float('-inf')
-                
-                # サンプリング
-                # 確率が0のトークンを除外
-                valid_logits = next_logits[next_logits != float('-inf')]
-                if len(valid_logits) == 0:
+                probs = next_token_probabilities(
+                    next_logits, generated, self.tokenizer,
+                    temperature=max(temperature, 0.1), top_k=top_k, top_p=top_p,
+                    repetition_penalty=repetition_penalty, recency_weighted=True,
+                    no_repeat_ngram_size=no_repeat_ngram_size,
+                    avoid=self._get_conjunction_token_ids() if step == 0 else (),
+                )
+                if probs is None:
                     break
-                
-                probs = F.softmax(next_logits, dim=-1)
-                # 数値安定性のため、NaNチェック
-                if torch.isnan(probs).any():
-                    probs = F.softmax(next_logits.fill_(0.0), dim=-1)
-                
                 next_token = torch.multinomial(probs, num_samples=1)
                 next_token_id = next_token.item()
-                
-                # EOS/EOF検出
                 if next_token_id in (self.tokenizer.eos_id, self.tokenizer.eof_id):
                     break
-
-                # PAD/BOFトークンはスキップ
-                if next_token_id in (self.tokenizer.pad_id, self.tokenizer.bof_id):
-                    continue
-                
                 generated.append(next_token_id)
-                ngram_history.append(tuple(generated[-no_repeat_ngram_size:]) if len(generated) >= no_repeat_ngram_size else tuple(generated))
-                
-                tokens = torch.cat([tokens, next_token.unsqueeze(0)], dim=1)
-                
-                # 長すぎる場合は終了
-                if len(generated) >= max_length:
-                    break
-        
-        # デコード（BOS/EOSを除く）
-        decoded = self.tokenizer.decode(generated, skip_special=True)
+                input_ids = next_token.unsqueeze(0)
+
+        output_ids = content_ids + generated if return_full_text else generated
+        decoded = self.tokenizer.decode(output_ids, skip_special=True)
         return decoded.strip()
 
     def measurement_uncertainty(
@@ -3705,9 +3769,9 @@ class NeuroQuantumAI:
             return -(p * torch.log(p.clamp_min(1e-12))).sum(-1).item()
 
         with torch.no_grad():
-            base = F.softmax(self.model(tokens)[0, -1].float(), dim=-1)
+            base = F.softmax(self.model(tokens, last_token_only=True)[0, -1].float(), dim=-1)
             with self.model.measurement(measurement_rate):
-                probs = torch.stack([F.softmax(self.model(tokens)[0, -1].float(), dim=-1)
+                probs = torch.stack([F.softmax(self.model(tokens, last_token_only=True)[0, -1].float(), dim=-1)
                                      for _ in range(shots)])
         mean_p = probs.mean(0)
         top1 = probs.argmax(-1)
@@ -3725,12 +3789,11 @@ class NeuroQuantumAI:
             },
         }
         if max_length > 0:
-            prefix = self.tokenizer.decode(content_ids, skip_special=True).strip()
-            answers = []
-            for _ in range(shots):
-                text = self.generate(prompt, max_length=max_length, top_k=1,
-                                     measurement_rate=measurement_rate)
-                answers.append(text[len(prefix):].strip() if text.startswith(prefix) else text)
+            answers = [
+                self.generate(prompt, max_length=max_length, top_k=1,
+                              measurement_rate=measurement_rate, return_full_text=False)
+                for _ in range(shots)
+            ]
             pairs = [(a, b) for i, a in enumerate(answers) for b in answers[i + 1:]]
             result['answers'] = answers
             result['answer_agreement'] = Counter(answers).most_common(1)[0][1] / shots
@@ -3911,6 +3974,7 @@ class NeuroQuantumAI:
                     continue
                 response = self.generate(
                     prompt=user_input,
+                    return_full_text=False,
                     max_length=max_length,
                     temp_min=temp_min,
                     temp_max=temp_max
@@ -4447,7 +4511,7 @@ def main(num_neurons: int = 4096):
     
     for question in questions:
         print(f"\n👤 User: {question}")
-        response = ai.generate(question, max_length=80, temp_min=0.4, temp_max=0.8)
+        response = ai.generate(question, max_length=80, temp_min=0.4, temp_max=0.8, return_full_text=False)
         print(f"🤖 ニューロQ: {response}")
     
     # チャットモード
