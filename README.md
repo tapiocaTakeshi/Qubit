@@ -248,6 +248,22 @@ RunPodでのサーバーレス利用では、ハンドラーへ次のような�
 }
 ~~~
 
+### 日本語の回答生成と KV キャッシュ
+
+学習済みの `NeuroQuantumAI` では、`max_length` は**新しく生成するトークン数**の上限です。長い質問や参考文を渡しても、この上限は減りません。通常の `generate()` は従来どおり入力を含む文字列を返します。対話モードと `generate_with_search()` は既定で回答部分のみを返します。
+
+~~~python
+answer = ai.generate("日本の首都は", max_length=64, return_full_text=False)
+answer, hits = ai.generate_with_search("量子ビットとは？", max_length=80, return_results=True)
+~~~
+
+通常の生成ではリクエストごとに各層の直近のキーと値を保持します。初回は入力全体、以降は新しい1トークンを処理し、最後の位置だけで語彙ごとのスコアを計算します。保存範囲は各層の `attention_window` で制限されます。次の場合は文脈を再計算します。
+
+- 入力が `max_seq_len` を超え、先頭を切り落とすたびに絶対位置が変わる場合
+- 外部埋め込み、測定サンプリング、または文脈全体のコヒーレンスを使う `temperature_mode="apqb"` を利用する場合
+
+比較用に Python では `use_cache=False`、RunPod の `action="inference"` では `parameters.use_cache` に `false` を指定できます。キャッシュはモデルの重みに保存されません。計算順に伴う丸め誤差やサンプリングにより、生成文が変わることがあります。
+
 学習機能では、Qubit独自のモデルを日本語データセット、指示データ、会話データ、数学・コードデータへ段階的に適応させる構成を採用しています。
 
 ### TypeScript / JavaScript

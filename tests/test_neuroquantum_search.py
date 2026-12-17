@@ -272,7 +272,11 @@ def test_neuroquantum_ai_search_and_rag(tiny_model, monkeypatch):
     monkeypatch.setattr(ai, "generate", fake_generate)
     text, hits = ai.generate_with_search("量子力学とは？", top_k=2, return_results=True, max_length=5)
     assert text == "生成結果" and hits[0].doc_id == "q"
-    assert "[1] 量子コンピュータ" in captured["prompt"] and captured["kwargs"] == {"max_length": 5}
+    assert "[1] 量子コンピュータ" in captured["prompt"]
+    assert captured["kwargs"] == {"max_length": 5, "return_full_text": False}
+
+    ai.generate_with_search("量子力学とは？", return_full_text=True)
+    assert captured["kwargs"] == {"return_full_text": True}
 
     ai.clear_documents()
     assert ai.generate_with_search("量子") == "生成結果"

@@ -100,7 +100,7 @@ class NeuroQuantumModelBackend:
     """Backend powered by the real torch-backed NeuroQuantum model.
 
     Loads the trained model and tokenizer via ``inference.load_model`` and
-    generates with ``inference.generate``. Requires ``torch`` and a model
+    generates with ``inference.generate_text``. Requires ``torch`` and a model
     checkpoint to be present, so it is opt-in (``--backend neuroquantum-model``)
     rather than part of auto-selection.
     """
@@ -115,12 +115,9 @@ class NeuroQuantumModelBackend:
         self._model, self._tokenizer, self._config, self._device = inference.load_model()
 
     def reply(self, message: str, history: List[Message]) -> str:
-        return self._inference.generate(
-            self._model,
-            self._tokenizer,
-            self._config,
-            self._device,
-            message,
+        return self._inference.generate_text(
+            self._model, self._tokenizer, f"質問: {message}\n回答:",
+            device=self._device, return_full_text=False,
         )
 
 

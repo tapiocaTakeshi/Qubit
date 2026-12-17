@@ -61,7 +61,9 @@ try:
     from neuroquantum_layered import (
         NeuroQuantum,
         NeuroQuantumConfig,
+        NeuroQuantumDecoder,
         NeuroQuantumTokenizer,
+        next_token_probabilities,
         migrate_legacy_state_dict,
     )
     NEUROQUANTUM_AVAILABLE = True
@@ -372,16 +374,7 @@ class EndpointHandler:
                 self.config["vocab_size"] = tok_vocab
 
             # Build model
-            nq_config = NeuroQuantumConfig(
-                vocab_size=self.config["vocab_size"],
-                embed_dim=self.config["embed_dim"],
-                hidden_dim=self.config.get("hidden_dim", self.config["embed_dim"] * 2),
-                num_heads=self.config["num_heads"],
-                num_layers=self.config["num_layers"],
-                max_seq_len=self.config["max_seq_len"],
-                dropout=self.config.get("dropout", 0.1),
-                lambda_entangle=self.config.get("entangle_strength", 0.5),
-            )
+            nq_config = NeuroQuantumConfig.from_checkpoint(self.config)
             self.model = NeuroQuantum(config=nq_config).to(self.device)
             migrated = migrate_legacy_state_dict(checkpoint["model_state"], self.model)
 
@@ -429,16 +422,7 @@ class EndpointHandler:
                     model_file=tokenizer_path,
                 )
                 print(f"[handler] Tokenizer: sp={self.tokenizer.sp is not None} path={tokenizer_path}")
-                nq_config = NeuroQuantumConfig(
-                    vocab_size=self.config["vocab_size"],
-                    embed_dim=self.config["embed_dim"],
-                    hidden_dim=self.config.get("hidden_dim", self.config["embed_dim"] * 2),
-                    num_heads=self.config["num_heads"],
-                    num_layers=self.config["num_layers"],
-                    max_seq_len=self.config["max_seq_len"],
-                    dropout=self.config.get("dropout", 0.1),
-                    lambda_entangle=self.config.get("entangle_strength", 0.5),
-                )
+                nq_config = NeuroQuantumConfig.from_checkpoint(self.config)
                 self.model = NeuroQuantum(config=nq_config).to(self.device)
                 self.model.eval()
                 print("[handler] NeuroQuantum model initialized (no checkpoint)")
@@ -640,108 +624,45 @@ class EndpointHandler:
             return [{"generated_text": ""}]
 
         input_tensor = torch.tensor([tokens], dtype=torch.long, device=self.device)
-        generated = list(tokens)
-        max_seq_len = self.config["max_seq_len"]
-
-        # Debug: track first generated token IDs
+        generated = []
         debug_tokens = []
 
         self.model.eval()
+        decoder = NeuroQuantumDecoder(self.model, max_seq_len=self.config["max_seq_len"],
+                                      use_cache=params.get("use_cache", True))
         with torch.no_grad():
             for step in range(max_new_tokens):
-                seq = input_tensor[:, -max_seq_len:]
-                logits = self.model(seq)[:, -1, :] / max(temperature, 1e-5)
-
-                # Apply repetition controls before top-k/top-p filtering so a
-                # repeated token cannot survive filtering with an artificially
-                # high rank.  The old order filtered first, which made the
-                # penalty ineffective for the most repetitive token.
-                if len(generated) > 1:
-                    recent = generated[-100:]
-                    counts = {}
-                    for token_id in recent:
-                        counts[token_id] = counts.get(token_id, 0) + 1
-                    for token_id, count in counts.items():
-                        if token_id >= logits.size(-1):
-                            continue
-                        if logits[0, token_id] > 0:
-                            logits[0, token_id] /= max(repetition_penalty, 1.0) ** (1 + 0.15 * count)
-                        else:
-                            logits[0, token_id] *= max(repetition_penalty, 1.0) ** (1 + 0.15 * count)
-                        logits[0, token_id] -= presence_penalty + frequency_penalty * count
-
-                    # Standard no-repeat n-gram blocking.
-                    n = no_repeat_ngram_size
-                    if n >= 2 and len(generated) >= n - 1:
-                        prefix = tuple(generated[-(n - 1):])
-                        for i in range(len(generated) - n + 1):
-                            if tuple(generated[i:i + n - 1]) == prefix:
-                                banned = generated[i + n - 1]
-                                if banned < logits.size(-1):
-                                    logits[0, banned] = float('-inf')
-
-                    # Block continuation of repeated short spans (the failure
-                    # mode seen in Japanese Wikipedia generations).
-                    for span in range(1, min(8, len(generated) // 2) + 1) if params.get("repeat_span_blocking", True) else ():
-                        suffix = tuple(generated[-span:])
-                        for i in range(len(generated) - 2 * span):
-                            if tuple(generated[i:i + span]) == suffix:
-                                candidate = generated[i + span]
-                                if candidate < logits.size(-1):
-                                    logits[0, candidate] = float('-inf')
-
-                # Keep the answer from terminating immediately, but allow EOS
-                # once a useful minimum has been generated.
-                if step < min_new_tokens:
-                    logits[0, self.tokenizer.eos_id] = float('-inf')
-                    logits[0, self.tokenizer.eof_id] = float('-inf')
-
-                if top_k > 0:
-                    k = min(top_k, logits.size(-1))
-                    topk_vals = torch.topk(logits, k)[0]
-                    logits[logits < topk_vals[:, -1:]] = float('-inf')
-
-                if top_p < 1.0:
-                    sorted_logits, sorted_indices = torch.sort(logits, descending=True)
-                    cumulative_probs = torch.cumsum(F.softmax(sorted_logits, dim=-1), dim=-1)
-                    to_remove = cumulative_probs > top_p
-                    to_remove[:, 1:] = to_remove[:, :-1].clone()
-                    to_remove[:, 0] = False
-                    indices_to_remove = sorted_indices[to_remove]
-                    logits[0, indices_to_remove] = float('-inf')
-
-                probs = F.softmax(logits, dim=-1)
-                if not torch.isfinite(probs).all() or probs.sum() <= 0:
-                    # If blocking removed every candidate, fall back to the
-                    # unblocked distribution instead of returning NaNs.
-                    probs = F.softmax((self.model(seq)[:, -1, :] / max(temperature, 1e-5)), dim=-1)
+                logits = decoder.step(input_tensor)[0]
+                probs = next_token_probabilities(
+                    logits, generated, self.tokenizer,
+                    temperature=temperature, top_k=top_k, top_p=top_p,
+                    repetition_penalty=repetition_penalty,
+                    no_repeat_ngram_size=no_repeat_ngram_size,
+                    presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
+                    repeat_span_blocking=params.get("repeat_span_blocking", True),
+                    block_eos=ignore_eos or step < min_new_tokens,
+                )
+                if probs is None:
+                    return [{"error": "No valid next token available"}]
                 nxt = torch.multinomial(probs, 1)
                 nxt_id = nxt.item()
 
-                # Debug: record first 10 generated tokens
                 if step < 10:
-                    top5 = torch.topk(probs, 5)
-                    top5_ids = top5.indices[0].tolist()
-                    top5_probs = top5.values[0].tolist()
+                    top5 = torch.topk(probs, min(5, probs.numel()))
                     debug_tokens.append({
                         "step": step, "generated_id": nxt_id,
-                        "top5_ids": top5_ids,
-                        "top5_probs": [round(p, 4) for p in top5_probs],
+                        "top5_ids": top5.indices.tolist(),
+                        "top5_probs": [round(p, 4) for p in top5.values.tolist()],
                         "is_eos": nxt_id == self.tokenizer.eos_id,
                         "is_eof": nxt_id == self.tokenizer.eof_id,
                     })
 
-                if not ignore_eos and nxt_id in (self.tokenizer.eos_id, self.tokenizer.eof_id):
+                if nxt_id in (self.tokenizer.eos_id, self.tokenizer.eof_id):
                     break
-                if nxt_id in (self.tokenizer.pad_id, self.tokenizer.bof_id):
-                    # Still update input_tensor to avoid regenerating the same token
-                    input_tensor = torch.cat([input_tensor, nxt], dim=1)
-                    continue
-
                 generated.append(nxt_id)
-                input_tensor = torch.cat([input_tensor, nxt], dim=1)
+                input_tensor = nxt.unsqueeze(0)
 
-        generated_text = self.tokenizer.decode(generated[len(tokens):], skip_special=True)
+        generated_text = self.tokenizer.decode(generated, skip_special=True)
         # Final text-level guard for tokenizers that split a repeated phrase
         # into different IDs. Collapse repeated suffixes and sentences.
         for span in range(min(120, len(generated_text) // 2), 7, -1) if params.get("deduplicate_output", True) else ():
@@ -769,7 +690,7 @@ class EndpointHandler:
                      "eof_id": self.tokenizer.eof_id,
                      "vocab_size": self.config.get("vocab_size"),
                      "has_sp": self.tokenizer.sp is not None,
-                     "generated_token_count": len(generated) - len(tokens),
+                     "generated_token_count": len(generated),
                      "debug_tokens": debug_tokens,
                  }}]
 
