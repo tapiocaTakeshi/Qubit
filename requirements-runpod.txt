@@ -1,6 +1,7 @@
 torch>=2.4.0
 numpy>=1.24.0
-sentencepiece>=0.1.99
+# 0.2.3 generates protobuf code that requires a 7.x runtime.
+sentencepiece==0.2.2
 protobuf>=4.25.0,<7
 huggingface-hub>=0.30.0,<1.0
 datasets>=2.18.0
